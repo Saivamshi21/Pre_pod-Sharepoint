@@ -1,0 +1,1392 @@
+// ==UserScript==
+// @name         Pre-Prod- Excel + PDF + SharePoint, NEW
+// @namespace    http://tampermonkey.net/
+// @version      6.3.0
+// @description  Download Excel + auto-open SharePoint folder. Zero memory. 500+ entries safe. Dual timestamps.
+// @match        https://pre-prod.amazon.com/*
+// @grant        GM_download
+// @require      https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    let chatData = [];
+    let pendingRequest = null;
+    let botResponseReady = false;
+    let currentUsername = null;
+    let cachedElements = {};
+    let savedTestAccount = {};
+    let responseQueue = [];
+    let dailyResetTimer = null;
+
+    const CONFIG = {
+        PDF_BATCH_SIZE: 200,
+        JPEG_QUALITY: 0.92,
+        MAX_IMG_DIM: 1920,
+        MEMORY_WARN_THRESHOLD: 300,
+        IMAGE_PROCESS_DELAY: 50,
+    };
+
+    const STORAGE_KEYS = {
+        queue: 'chatScraper_responseQueue',
+        data: 'chatScraper_savedData',
+        username: 'chatScraperUsername',
+        testAccount: 'chatScraperTestAccount',
+        lastResetDate: 'chatScraper_lastResetDate',
+        spFolderUrl: 'chatScraper_spFolderUrl'
+    };
+
+    // ===== SHAREPOINT — Just a folder URL =====
+    function getSPFolderUrl() {
+        return localStorage.getItem(STORAGE_KEYS.spFolderUrl) || '';
+    }
+    function setSPFolderUrl(url) {
+        localStorage.setItem(STORAGE_KEYS.spFolderUrl, url.trim());
+        updateSharePointIndicator();
+    }
+    function openSPFolder() {
+        const url = getSPFolderUrl();
+        if (url) window.open(url, '_blank');
+    }
+
+    // ===== IndexedDB Image Store =====
+    const ImageStore = {
+        dbName: 'chatScraperImagesDB',
+        storeName: 'images',
+        db: null,
+        _initPromise: null,
+
+        async init() {
+            if (this.db) return;
+            if (this._initPromise) return this._initPromise;
+            this._initPromise = new Promise((resolve, reject) => {
+                const request = indexedDB.open(this.dbName, 1);
+                request.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(this.storeName))
+                        db.createObjectStore(this.storeName, { keyPath: 'id' });
+                };
+                request.onsuccess = (e) => {
+                    this.db = e.target.result;
+                    this.db.onclose = () => { this.db = null; this._initPromise = null; };
+                    resolve();
+                };
+                request.onerror = () => { this._initPromise = null; reject(request.error); };
+            });
+            return this._initPromise;
+        },
+
+        async ensureDB() {
+            if (!this.db) { this._initPromise = null; await this.init(); }
+            try { this.db.transaction(this.storeName, 'readonly'); }
+            catch { this.db = null; this._initPromise = null; await this.init(); }
+            return this.db;
+        },
+
+        async save(id, imageData, metadata = {}) {
+            const db = await this.ensureDB();
+            return new Promise((resolve, reject) => {
+                try {
+                    const tx = db.transaction(this.storeName, 'readwrite');
+                    tx.objectStore(this.storeName).put({
+                        id, data: imageData,
+                        width: metadata.width || 0, height: metadata.height || 0,
+                        sizeKB: Math.round((imageData?.length || 0) * 0.75 / 1024),
+                        savedAt: Date.now()
+                    });
+                    tx.oncomplete = () => resolve(true);
+                    tx.onerror = () => reject(tx.error);
+                    tx.onabort = () => reject(tx.error || new Error('Aborted'));
+                } catch (e) { reject(e); }
+            });
+        },
+
+        async get(id) {
+            const db = await this.ensureDB();
+            return new Promise((resolve, reject) => {
+                try {
+                    const tx = db.transaction(this.storeName, 'readonly');
+                    const req = tx.objectStore(this.storeName).get(id);
+                    req.onsuccess = () => resolve(req.result || null);
+                    req.onerror = () => reject(req.error);
+                } catch (e) { reject(e); }
+            });
+        },
+
+        async getImageData(id) {
+            try { const r = await this.get(id); return (r?.data?.startsWith('data:image')) ? r.data : null; }
+            catch { return null; }
+        },
+
+        async has(id) { try { return (await this.getImageData(id)) !== null; } catch { return false; } },
+
+        async verify(id) {
+            try {
+                const r = await this.get(id);
+                return { exists: !!r, hasData: !!(r?.data), isImage: !!(r?.data?.startsWith('data:image')), sizeKB: r?.sizeKB || 0 };
+            } catch { return { exists: false, hasData: false, isImage: false, sizeKB: 0 }; }
+        },
+
+        async clear() {
+            const db = await this.ensureDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(this.storeName, 'readwrite');
+                tx.objectStore(this.storeName).clear();
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        },
+
+        async count() {
+            const db = await this.ensureDB();
+            return new Promise((resolve) => {
+                try {
+                    const tx = db.transaction(this.storeName, 'readonly');
+                    const req = tx.objectStore(this.storeName).count();
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => resolve(0);
+                } catch { resolve(0); }
+            });
+        },
+
+        async getStats() {
+            const db = await this.ensureDB();
+            return new Promise((resolve) => {
+                try {
+                    const tx = db.transaction(this.storeName, 'readonly');
+                    const req = tx.objectStore(this.storeName).getAll();
+                    req.onsuccess = () => {
+                        const items = req.result || [];
+                        let totalKB = 0, valid = 0, invalid = 0;
+                        const ids = [];
+                        items.forEach(r => {
+                            ids.push(r.id);
+                            if (r.data?.startsWith('data:image')) { valid++; totalKB += (r.sizeKB || Math.round(r.data.length * 0.75 / 1024)); }
+                            else invalid++;
+                        });
+                        resolve({ total: items.length, valid, invalid, totalKB, totalMB: (totalKB / 1024).toFixed(1), ids });
+                    };
+                    req.onerror = () => resolve({ total: 0, valid: 0, invalid: 0, totalKB: 0, totalMB: '0', ids: [] });
+                } catch { resolve({ total: 0, valid: 0, invalid: 0, totalKB: 0, totalMB: '0', ids: [] }); }
+            });
+        },
+
+        async migrateFromOld() {
+            const oldNames = ['chatScraperImages', 'chatScraperImagesV2', 'chatScraperImagesV3'];
+            let migrated = 0;
+            for (const oldName of oldNames) {
+                if (oldName === this.dbName) continue;
+                try {
+                    const oldData = await new Promise((resolve) => {
+                        const req = indexedDB.open(oldName);
+                        req.onsuccess = (e) => {
+                            const db = e.target.result;
+                            if (!db.objectStoreNames.contains('images')) { db.close(); resolve([]); return; }
+                            try {
+                                const tx = db.transaction('images', 'readonly');
+                                const g = tx.objectStore('images').getAll();
+                                g.onsuccess = () => { db.close(); resolve(g.result || []); };
+                                g.onerror = () => { db.close(); resolve([]); };
+                            } catch { db.close(); resolve([]); }
+                        };
+                        req.onerror = () => resolve([]);
+                        req.onupgradeneeded = (e) => { e.target.transaction.abort(); resolve([]); };
+                    });
+                    for (const record of oldData) {
+                        if (record.id && record.data?.startsWith('data:image')) {
+                            if (!(await this.has(record.id))) {
+                                await this.save(record.id, record.data, { width: record.width || 0, height: record.height || 0 });
+                                migrated++;
+                            }
+                        }
+                    }
+                } catch { }
+            }
+            return migrated;
+        }
+    };
+
+    // ===== DAILY RESET =====
+    function checkDailyReset() {
+        const today = new Date().toLocaleDateString('en-US');
+        const lastReset = localStorage.getItem(STORAGE_KEYS.lastResetDate);
+        if (lastReset && lastReset !== today) performDailyReset();
+        localStorage.setItem(STORAGE_KEYS.lastResetDate, today);
+    }
+    function performDailyReset() {
+        const c = chatData.length;
+        chatData = []; responseQueue = [];
+        saveDataToStorage(); saveQueueToStorage();
+        ImageStore.clear().catch(() => {});
+        localStorage.setItem(STORAGE_KEYS.lastResetDate, new Date().toLocaleDateString('en-US'));
+        updateStatus(); refreshPanelState();
+        if (c > 0) showNotification(`Daily reset: ${c} entries cleared`, 'info');
+    }
+    function scheduleDailyReset() {
+        if (dailyResetTimer) clearTimeout(dailyResetTimer);
+        const now = new Date(), rt = new Date(now);
+        rt.setHours(23, 59, 0, 0);
+        if (now >= rt) rt.setDate(rt.getDate() + 1);
+        dailyResetTimer = setTimeout(() => { performDailyReset(); scheduleDailyReset(); }, rt - now);
+    }
+
+    // ===== PERSISTENCE =====
+    function saveQueueToStorage() {
+        try { localStorage.setItem(STORAGE_KEYS.queue, JSON.stringify(responseQueue.map(i => ({ ...i, _savedAt: i._savedAt || Date.now() })))); } catch {}
+    }
+    function loadQueueFromStorage() {
+        try {
+            const s = localStorage.getItem(STORAGE_KEYS.queue);
+            if (s) { const p = JSON.parse(s); responseQueue = p.filter(i => (Date.now() - (i._savedAt || 0)) < 86400000); if (responseQueue.length !== p.length) saveQueueToStorage(); }
+        } catch { responseQueue = []; }
+    }
+    function saveDataToStorage() {
+        try { const c = chatData.map(i => { const o = { ...i }; delete o.attachment; return o; }); localStorage.setItem(STORAGE_KEYS.data, JSON.stringify(c)); } catch (e) { console.error('[Storage]', e); }
+    }
+    function loadDataFromStorage() {
+        try { const s = localStorage.getItem(STORAGE_KEYS.data); if (s) { chatData = JSON.parse(s); chatData.forEach(i => { delete i.attachment; }); } } catch { chatData = []; }
+    }
+
+    // ===== UTILITIES =====
+    const getElement = (id) => { if (!cachedElements[id]) cachedElements[id] = document.getElementById(id); return cachedElements[id]; };
+    const clearElementCache = () => { cachedElements = {}; };
+    const formatLocalTime = (iso) => new Date(iso).toLocaleString('en-US', { year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true });
+    const formatTimeOnly = (iso) => new Date(iso).toLocaleString('en-US', { hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true });
+    const formatDate = (iso) => new Date(iso).toLocaleDateString('en-US', { year:'numeric',month:'2-digit',day:'2-digit' });
+    const formatResponseTime = (ms) => ms < 1000 ? `${Math.round(ms)} ms` : `${(ms/1000).toFixed(2)} s`;
+    const debounce = (fn, delay) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), delay); }; };
+    const loadSavedTestAccount = () => { try { const s = localStorage.getItem(STORAGE_KEYS.testAccount); if (s) savedTestAccount = JSON.parse(s); } catch {} };
+    const saveTestAccount = (d) => { savedTestAccount = d; localStorage.setItem(STORAGE_KEYS.testAccount, JSON.stringify(d)); };
+
+    function processImageForStorage(dataUrl) {
+        return new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+                const ow = img.naturalWidth, oh = img.naturalHeight;
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                let tw = ow, th = oh;
+                if (tw > 3840 || th > 3840) { const s = Math.min(3840/tw, 3840/th); tw = Math.round(tw*s); th = Math.round(th*s); }
+                canvas.width = tw; canvas.height = th;
+                ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(img, 0, 0, tw, th);
+                const pngDataUrl = canvas.toDataURL('image/png');
+                canvas.width = 0; canvas.height = 0;
+                resolve({ dataUrl: pngDataUrl, format:'png', originalWidth:ow, originalHeight:oh, processedWidth:tw, processedHeight:th, fileSize: Math.round(pngDataUrl.length * 0.75 / 1024) });
+            };
+            img.onerror = () => resolve({ dataUrl, format:'png', originalWidth:800, originalHeight:600, processedWidth:800, processedHeight:600, fileSize:0 });
+            img.src = dataUrl;
+        });
+    }
+
+    function compressImageForPDF(dataUrl) {
+        return new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                let tw = img.naturalWidth, th = img.naturalHeight;
+                if (tw > CONFIG.MAX_IMG_DIM || th > CONFIG.MAX_IMG_DIM) { const s = Math.min(CONFIG.MAX_IMG_DIM/tw, CONFIG.MAX_IMG_DIM/th); tw = Math.round(tw*s); th = Math.round(th*s); }
+                canvas.width = tw; canvas.height = th;
+                ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0,0,tw,th);
+                ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(img, 0, 0, tw, th);
+                const compressed = canvas.toDataURL('image/jpeg', CONFIG.JPEG_QUALITY);
+                const originalKB = Math.round(dataUrl.length * 0.75 / 1024);
+                const compressedKB = Math.round(compressed.length * 0.75 / 1024);
+                canvas.width = 0; canvas.height = 0;
+                resolve({ dataUrl: compressed, width:tw, height:th, originalKB, compressedKB, ratio: originalKB > 0 ? ((1-compressedKB/originalKB)*100).toFixed(0) : 0 });
+            };
+            img.onerror = () => resolve({ dataUrl, width:800, height:600, originalKB:0, compressedKB:0, ratio:0 });
+            img.src = dataUrl;
+        });
+    }
+
+    // ===== EXCEL GENERATOR =====
+    async function generateExcelBuffer(entries) {
+        const wb = new ExcelJS.Workbook();
+        wb.creator = currentUsername || 'Pre-Prod'; wb.created = new Date();
+        const sh = wb.addWorksheet('Pre-Prod Data', { views: [{ state:'frozen', ySplit:1, xSplit:1 }] });
+
+        sh.columns = [
+            { header:'S.No', key:'sNo', width:6 },
+            { header:'HVA', key:'hva', width:20 },
+            { header:'Message ID', key:'messageId', width:30 },
+            { header:'Conversation ID', key:'conversationId', width:30 },
+            { header:'Query', key:'query', width:45 },
+            { header:'Pre-Prod Bot Response', key:'preProdBotResponse', width:50 },
+            { header:'Response Time', key:'responseTimeFormatted', width:14 },
+            { header:'Response Correct/Incorrect', key:'responseCorrectOrIncorrect', width:18 },
+            { header:'Ground Truth Response', key:'groundTruthResponse', width:45 },
+            { header:'Observations', key:'observations', width:35 },
+            { header:'Screenshot Ref', key:'screenshotRef', width:25 },
+            { header:'GCS / MCS Link', key:'gcsLink', width:30 },
+            { header:'Test Account Email', key:'testAccountEmail', width:25 },
+            { header:'Test Account Password', key:'testAccountPassword', width:18 },
+            { header:'Test Account Customer ID', key:'testAccountCustomerId', width:22 },
+            { header:'Testing Date', key:'testingDate', width:14 },
+            { header:'Tester Login', key:'testerLogin', width:14 },
+            { header:'Query Timestamp', key:'queryLocalTime', width:16 },
+            { header:'Feedback Timestamp', key:'savedLocalTime', width:16 }
+        ];
+
+        const hr = sh.getRow(1);
+        hr.font = { bold:true, color:{argb:'FFFFFFFF'}, size:10 };
+        hr.fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FF232F3E'} };
+        hr.alignment = { vertical:'middle', horizontal:'center', wrapText:true };
+        hr.height = 30;
+
+        const sc = { 'Correct':{bg:'FFD4EDDA',text:'FF155724'}, 'Incorrect':{bg:'FFF8D7DA',text:'FF721C24'} };
+        let imgIdx = 0;
+        const totalImg = entries.filter(d => d._hasImage).length;
+        const totalBRef = Math.ceil(totalImg / CONFIG.PDF_BATCH_SIZE);
+
+        for (let i = 0; i < entries.length; i++) {
+            const item = entries[i];
+            let ref = 'No image';
+            if (item._hasImage) { imgIdx++; const fn = Math.ceil(imgIdx/CONFIG.PDF_BATCH_SIZE); const pg = ((imgIdx-1)%CONFIG.PDF_BATCH_SIZE)+2; ref = totalBRef > 1 ? `PDF Part ${fn}, Page ${pg}` : `See PDF - Page ${pg}`; }
+
+            const row = sh.addRow({
+                sNo:item.sNo, hva:item.hva, messageId:item.messageId, conversationId:item.conversationId,
+                query:item.query, preProdBotResponse:item.preProdBotResponse, responseTimeFormatted:item.responseTimeFormatted,
+                responseCorrectOrIncorrect:item.responseCorrectOrIncorrect, groundTruthResponse:item.groundTruthResponse||'',
+                observations:item.observations||'', screenshotRef:ref, gcsLink:item.gcsLink||'',
+                testAccountEmail:item.testAccountEmail||'', testAccountPassword:item.testAccountPassword||'',
+                testAccountCustomerId:item.testAccountCustomerId||'', testingDate:item.testingDate,
+                testerLogin:item.testerLogin, queryLocalTime:item.queryLocalTime||'N/A', savedLocalTime:item.savedLocalTime||'N/A'
+            });
+
+            if (i%2===0) row.fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFF8F9FA'} };
+            const s = sc[item.responseCorrectOrIncorrect];
+            if (s) { row.getCell(8).fill = { type:'pattern', pattern:'solid', fgColor:{argb:s.bg} }; row.getCell(8).font = { bold:true, color:{argb:s.text} }; }
+            row.getCell(8).alignment = { horizontal:'center', vertical:'middle' };
+            row.getCell(7).alignment = { horizontal:'center', vertical:'middle' };
+            row.getCell(11).font = item._hasImage ? { color:{argb:'FF0066CC'}, italic:true, size:10 } : { color:{argb:'FF999999'}, italic:true, size:9 };
+            row.getCell(18).alignment = { horizontal:'center', vertical:'middle', wrapText:true };
+            row.getCell(19).alignment = { horizontal:'center', vertical:'middle', wrapText:true };
+            for (let c=1; c<=19; c++) {
+                if (c!==18 && c!==19) row.getCell(c).alignment = { wrapText:true, vertical:'top' };
+                row.getCell(c).border = { top:{style:'thin',color:{argb:'FFE0E0E0'}}, bottom:{style:'thin',color:{argb:'FFE0E0E0'}} };
+            }
+            row.getCell(1).alignment = { horizontal:'center', vertical:'middle' };
+            row.height = 45;
+        }
+
+        // Summary
+        const ss = wb.addWorksheet('Summary');
+        ss.columns = [{ header:'Metric', key:'metric', width:30 },{ header:'Value', key:'value', width:25 }];
+        const shr = ss.getRow(1);
+        shr.font = { bold:true, color:{argb:'FFFFFFFF'} };
+        shr.fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FF232F3E'} };
+
+        const cor = entries.filter(d => d.responseCorrectOrIncorrect==='Correct').length;
+        const inc = entries.filter(d => d.responseCorrectOrIncorrect==='Incorrect').length;
+        const avg = entries.length > 0 ? entries.reduce((s,d) => s+(d.responseTime||0),0)/entries.length : 0;
+        const hvaS = {}; entries.forEach(d => { hvaS[d.hva] = (hvaS[d.hva]||0)+1; });
+        const add = (m,v) => ss.addRow({ metric:m, value:v });
+
+        add('Total Entries', entries.length); add('Correct', cor); add('Incorrect', inc);
+        add('Accuracy', entries.length > 0 ? `${((cor/entries.length)*100).toFixed(1)}%` : '0%');
+        add('Avg Response Time', formatResponseTime(avg)); add('','');
+        add('--- HVA ---',''); Object.entries(hvaS).forEach(([h,c]) => add(h,c)); add('','');
+        add('--- Report ---',''); add('Tester', currentUsername);
+        add('Generated', formatLocalTime(new Date().toISOString())); add('Version','v6.3.0');
+
+        ss.eachRow((row,rn) => {
+            if (rn<=1) return;
+            const m = row.getCell(1).value;
+            if (m==='Correct') row.getCell(2).fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFD4EDDA'} };
+            if (m==='Incorrect') row.getCell(2).fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFF8D7DA'} };
+            if (typeof m==='string' && m.startsWith('---')) {
+                row.getCell(1).font = { bold:true, color:{argb:'FF232F3E'} };
+                row.getCell(1).fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFE8E8E8'} };
+                row.getCell(2).fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFE8E8E8'} };
+            }
+        });
+
+        return await wb.xlsx.writeBuffer();
+    }
+
+    // ===== QUEUE =====
+    function getCurrentResponse() { return responseQueue.length > 0 ? responseQueue[0] : null; }
+    function isValidMessage(text) { if (!text) return false; return !['N/A','NA','','UNDEFINED','NULL'].includes(text.trim().toUpperCase()); }
+    function addToQueue(data) {
+        if (!isValidMessage(data.userMessage) || !isValidMessage(data.botMessage)) return;
+        if (responseQueue.some(r => r.messageId===data.messageId && data.messageId!=='N/A')) return;
+        data._savedAt = Date.now(); data._queueId = `q_${Date.now()}_${Math.random().toString(36).substr(2,6)}`;
+        responseQueue.push(data); saveQueueToStorage(); refreshPanelState();
+    }
+    function removeCurrentFromQueue() { if (responseQueue.length > 0) { responseQueue.shift(); saveQueueToStorage(); } refreshPanelState(); }
+    function skipCurrentResponse() { if (!responseQueue.length) return; removeCurrentFromQueue(); showNotification(responseQueue.length > 0 ? `Skipped. ${responseQueue.length} pending.` : 'Skipped. Queue empty.', 'info'); }
+    function skipAllResponses() { const c = responseQueue.length; if (!c) return; responseQueue = []; saveQueueToStorage(); refreshPanelState(); showNotification(`Skipped all ${c}.`, 'info'); }
+    function refreshPanelState() { updateCaptureButtonState(responseQueue.length > 0); updateQueueDisplay(); updateBubble(); }
+
+    function updateQueueDisplay() {
+        const queueInfo = getElement('queueInfo'), queueDetail = getElement('queueDetail');
+        const skipBtn = getElement('skipBtn'), skipAllBtn = getElement('skipAllBtn');
+        const rtd = getElement('responseTimeDisplay');
+        const botInd = getElement('botResponseIndicator'), waitInd = getElement('waitingIndicator');
+        const count = responseQueue.length, current = getCurrentResponse();
+        if (count > 0 && current) {
+            if (botInd) botInd.style.display = 'block';
+            if (waitInd) waitInd.style.display = 'none';
+            if (skipBtn) skipBtn.style.display = 'block';
+            if (rtd) rtd.textContent = `Response time: ${current.responseTimeFormatted}`;
+            if (queueInfo) {
+                const age = Date.now() - (current._savedAt||Date.now());
+                const at = age<60000?'just now':age<3600000?`${Math.floor(age/60000)}m ago`:`${Math.floor(age/3600000)}h ago`;
+                queueInfo.innerHTML = count===1 ? `1 pending <span style="font-size:10px">(${at})</span>` : `${count} pending`;
+                queueInfo.style.display = 'block';
+            }
+            if (queueDetail) { const p = current.userMessage?.substring(0,50)||''; queueDetail.innerHTML = `<strong>Next:</strong> "${p}${current.userMessage?.length>50?'...':''}"` ; queueDetail.style.display = 'block'; }
+            if (skipAllBtn) skipAllBtn.style.display = count > 1 ? 'block' : 'none';
+        } else {
+            if (botInd) botInd.style.display = 'none';
+            if (waitInd) waitInd.style.display = 'block';
+            [skipBtn,skipAllBtn,queueInfo,queueDetail].forEach(el => { if(el) el.style.display='none'; });
+        }
+    }
+
+    // ===== USERNAME =====
+    function showUsernamePrompt() {
+        return new Promise((resolve) => {
+            const saved = localStorage.getItem(STORAGE_KEYS.username);
+            if (saved) { currentUsername = saved; resolve(saved); return; }
+            const modal = document.createElement('div');
+            modal.style.cssText = `position:fixed;inset:0;background:rgba(0,0,0,0.9);z-index:999999;display:flex;align-items:center;justify-content:center;font-family:Arial,sans-serif;`;
+            modal.innerHTML = `<div style="background:white;width:380px;max-width:95vw;border-radius:12px;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,0.5)">
+                <div style="background:linear-gradient(135deg,#FF9900,#e88b00);color:white;padding:20px;text-align:center"><h2 style="margin:0">Pre-Prod Review v6.3</h2></div>
+                <div style="padding:20px"><label style="display:block;font-weight:bold;margin-bottom:8px;font-size:13px">Tester Login <span style="color:#dc3545">*</span></label>
+                <input type="text" id="usernameInput" placeholder="Enter login/alias" style="width:100%;padding:12px;border:2px solid #ddd;border-radius:6px;font-size:14px;box-sizing:border-box"/>
+                <div id="usernameError" style="color:#dc3545;font-size:12px;margin-top:6px;display:none">Required</div>
+                <button id="submitUsername" style="width:100%;padding:12px;margin-top:15px;background:#28a745;color:white;border:none;border-radius:6px;font-size:14px;font-weight:bold;cursor:pointer">Continue</button></div></div>`;
+            document.body.appendChild(modal);
+            const input = modal.querySelector('#usernameInput');
+            setTimeout(() => input.focus(), 100);
+            const submit = () => { const u = input.value.trim(); if (!u) { modal.querySelector('#usernameError').style.display='block'; return; } currentUsername=u; localStorage.setItem(STORAGE_KEYS.username,u); modal.remove(); resolve(u); };
+            modal.querySelector('#submitUsername').onclick = submit;
+            input.onkeypress = (e) => { if (e.key==='Enter') submit(); };
+            input.oninput = () => { modal.querySelector('#usernameError').style.display='none'; input.style.borderColor='#FF9900'; };
+        });
+    }
+
+    const HVA_OPTIONS = ['Select HVA...','3WM (3-way match)','ATEP (Amazon Tax Exemption Program)','Account authority','Add User','Business Lists','Business Order Information','Custom Quotes','Business Prime','Guided Buying','PBI','Quantity Discount','Recurring Delivery','SSO','Shared Settings','None of the above','Custom'];
+
+    // ===== BUBBLE =====
+    function createFloatingBubble() {
+        const b = document.createElement('div');
+        b.id = 'chatScraperBubble';
+        b.style.cssText = `position:fixed;top:15px;left:15px;z-index:10001;width:50px;height:50px;border-radius:50%;background:linear-gradient(135deg,#FF9900,#e88b00);box-shadow:0 4px 15px rgba(255,153,0,0.5);cursor:pointer;display:none;align-items:center;justify-content:center;font-family:Arial;font-size:11px;font-weight:bold;color:#fff;text-align:center;line-height:1.1;user-select:none;`;
+        b.innerHTML = `<span id="bubbleCount" style="pointer-events:none">CR<br><span style="font-size:9px">6.3</span></span>`;
+        document.body.appendChild(b);
+        let bx=0,by=0,drag=false;
+        b.onmousedown = (e) => { e.preventDefault(); bx=e.clientX; by=e.clientY; drag=false;
+            document.onmouseup = () => { document.onmouseup=null; document.onmousemove=null; if(!drag) toggleMinimize(); };
+            document.onmousemove = (e) => { drag=true; b.style.top=(b.offsetTop-(by-e.clientY))+"px"; b.style.left=(b.offsetLeft-(bx-e.clientX))+"px"; bx=e.clientX; by=e.clientY; };
+        };
+    }
+    function updateBubble() {
+        const b = getElement('chatScraperBubble'); if (!b) return;
+        const q = responseQueue.length, c = chatData.length, el = b.querySelector('#bubbleCount');
+        if (q>0) el.innerHTML=`${q}<br><span style="font-size:8px">pending</span>`;
+        else if (c>0) el.innerHTML=`${c}<br><span style="font-size:8px">saved</span>`;
+        else el.innerHTML=`CR<br><span style="font-size:9px">6.3</span>`;
+    }
+    let isMinimized = false;
+    function toggleMinimize() {
+        const p=getElement('chatScraperPanel'), b=getElement('chatScraperBubble');
+        if (!p||!b) return; isMinimized=!isMinimized;
+        if (isMinimized) { p.style.display='none'; b.style.display='flex'; updateBubble(); }
+        else { p.style.display='block'; b.style.display='none'; }
+    }
+
+    function updateSharePointIndicator() {
+        const el = getElement('spIndicator'); if (!el) return;
+        const url = getSPFolderUrl();
+        if (url) {
+            el.style.background='#d4edda'; el.style.color='#155724'; el.style.borderColor='#28a745';
+            el.innerHTML = `📊 SP Folder: <strong>SET</strong> <span style="font-size:8px">(click to change)</span>`;
+        } else {
+            el.style.background='#fff3cd'; el.style.color='#856404'; el.style.borderColor='#ffc107';
+            el.innerHTML = `📊 SP Folder: <strong>Not set</strong> <span style="font-size:8px">(click to set)</span>`;
+        }
+    }
+
+    function openSPUrlPrompt() {
+        const current = getSPFolderUrl();
+        const modal = document.createElement('div');
+        modal.innerHTML = `
+        <div style="position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:100000;display:flex;align-items:center;justify-content:center;font-family:Arial">
+            <div style="background:#fff;width:500px;max-width:95vw;border-radius:12px;overflow:hidden">
+                <div style="background:linear-gradient(135deg,#0078d4,#005a9e);color:#fff;padding:15px 20px">
+                    <h3 style="margin:0">📊 SharePoint Folder URL</h3>
+                    <p style="margin:5px 0 0;font-size:11px;opacity:0.85">Paste your SharePoint folder link — it opens when you download Excel</p>
+                </div>
+                <div style="padding:20px">
+                    <input type="text" id="spUrlInput" value="${current}" placeholder="https://yourcompany.sharepoint.com/sites/YourSite/Shared Documents/YourFolder" style="width:100%;padding:12px;border:2px solid #ddd;border-radius:6px;font-size:12px;box-sizing:border-box"/>
+                    <div style="margin-top:10px;padding:10px;background:#d4edda;border-radius:6px;border:1px solid #28a745;font-size:11px;color:#155724">
+                        <strong>How it works:</strong>
+                        <ol style="margin:5px 0 0;padding-left:18px;line-height:1.8">
+                            <li>Paste your SharePoint folder URL above</li>
+                            <li>Click <strong>Download Excel</strong> — file downloads locally</li>
+                            <li>SharePoint folder <strong>auto-opens</strong> in new tab</li>
+                            <li>Drag the downloaded file into SharePoint</li>
+                        </ol>
+                    </div>
+                    ${current ? `<button id="spTestOpen" style="width:100%;padding:10px;margin-top:10px;background:#0078d4;color:#fff;border:none;border-radius:6px;cursor:pointer;font-weight:bold">🔗 Test — Open Folder Now</button>` : ''}
+                    <div style="display:flex;gap:10px;margin-top:15px">
+                        ${current ? `<button id="spClearUrl" style="padding:10px 15px;background:#dc3545;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px">Clear</button>` : ''}
+                        <button id="spCancelUrl" style="flex:1;padding:10px;background:#6c757d;color:#fff;border:none;border-radius:6px;cursor:pointer">Cancel</button>
+                        <button id="spSaveUrl" style="flex:1;padding:10px;background:#28a745;color:#fff;border:none;border-radius:6px;cursor:pointer;font-weight:bold">Save</button>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+        document.body.appendChild(modal);
+
+        const input = modal.querySelector('#spUrlInput');
+        setTimeout(() => input.focus(), 100);
+
+        modal.querySelector('#spSaveUrl').onclick = () => {
+            setSPFolderUrl(input.value);
+            modal.remove();
+            showNotification(input.value.trim() ? 'SharePoint folder URL saved!' : 'SharePoint folder URL cleared', 'success');
+        };
+        modal.querySelector('#spCancelUrl').onclick = () => modal.remove();
+        const clearBtn = modal.querySelector('#spClearUrl');
+        if (clearBtn) clearBtn.onclick = () => { input.value = ''; setSPFolderUrl(''); modal.remove(); showNotification('SharePoint URL cleared', 'info'); };
+        const testBtn = modal.querySelector('#spTestOpen');
+        if (testBtn) testBtn.onclick = () => { const url = input.value.trim(); if (url) window.open(url, '_blank'); else showNotification('Enter a URL first', 'warning'); };
+        input.onkeypress = (e) => { if (e.key==='Enter') modal.querySelector('#spSaveUrl').click(); };
+        modal.firstElementChild.onclick = (e) => { if (e.target===modal.firstElementChild) modal.remove(); };
+        const esc = (e) => { if (e.key==='Escape') { modal.remove(); document.removeEventListener('keydown',esc); } };
+        document.addEventListener('keydown', esc);
+    }
+
+    // ===== PANEL =====
+    function createControlPanel() {
+        const now = new Date(), resetTime = new Date(now);
+        resetTime.setHours(23,59,0,0);
+        if (now >= resetTime) resetTime.setDate(resetTime.getDate()+1);
+        const hoursUntilReset = Math.round((resetTime-now)/3600000);
+
+        const panel = document.createElement('div');
+        panel.id = 'chatScraperPanel';
+        panel.innerHTML = `
+            <style>
+                #chatScraperPanel{position:fixed;top:10px;left:10px;z-index:10000;background:#fff;border:2px solid #FF9900;border-radius:10px;box-shadow:0 4px 20px rgba(0,0,0,0.2);font-family:Arial,sans-serif;width:260px;font-size:12px}
+                .csp-btn{width:100%;padding:10px;border:none;border-radius:6px;cursor:pointer;font-weight:bold;font-size:12px;margin-bottom:8px;transition:opacity 0.15s}
+                .csp-btn:hover{opacity:0.9}
+            </style>
+            <div id="panelHeader" style="background:linear-gradient(135deg,#FF9900,#e88b00);color:#fff;padding:10px 12px;border-radius:8px 8px 0 0;display:flex;align-items:center;justify-content:space-between;font-weight:bold;font-size:13px;cursor:move">
+                <span>Pre-Prod Review</span>
+                <button id="minimizeBtn" style="background:rgba(255,255,255,0.3);border:none;color:#fff;width:22px;height:22px;border-radius:4px;cursor:pointer;font-size:14px">&minus;</button>
+            </div>
+            <div id="panelContent" style="padding:12px">
+                <div style="padding:6px 10px;margin-bottom:10px;background:#e3f2fd;color:#1565c0;border-radius:6px;font-size:11px;display:flex;align-items:center;justify-content:space-between">
+                    <span>User: <strong id="usernameDisplay">${currentUsername}</strong></span>
+                    <button id="changeUserBtn" style="background:none;border:none;color:#1565c0;cursor:pointer;font-size:10px;text-decoration:underline">Change</button>
+                </div>
+                <div id="spIndicator" style="padding:4px 10px;margin-bottom:8px;border-radius:6px;font-size:9px;text-align:center;border:1px solid #dee2e6;cursor:pointer" title="Click to set SharePoint folder URL">📊 SP Folder: <strong>Not set</strong></div>
+                <div id="resetTimer" style="padding:4px 10px;margin-bottom:8px;background:#f8f9fa;color:#6c757d;border-radius:6px;font-size:9px;text-align:center;border:1px solid #dee2e6">Reset 11:59 PM (~${hoursUntilReset}h)</div>
+                <div id="memoryIndicator" style="padding:4px 10px;margin-bottom:8px;background:#d4edda;color:#155724;border-radius:6px;font-size:9px;text-align:center;border:1px solid #28a745">Images on disk -- 0 in RAM</div>
+                <div id="botResponseIndicator" style="display:none;padding:8px;margin-bottom:10px;background:#d4edda;color:#155724;border-radius:6px;font-size:11px;text-align:center">
+                    <div style="font-weight:bold">Bot response detected!</div>
+                    <div id="responseTimeDisplay" style="margin-top:4px;font-size:10px">Response time: --</div>
+                </div>
+                <div id="queueInfo" style="display:none;padding:6px 10px;margin-bottom:6px;background:#e8f4fd;color:#0c5460;border-radius:6px;font-size:11px;text-align:center;font-weight:bold;border:1px solid #bee5eb"></div>
+                <div id="queueDetail" style="display:none;padding:6px 10px;margin-bottom:10px;background:#f8f9fa;color:#495057;border-radius:6px;font-size:10px;max-height:40px;overflow:hidden"></div>
+                <div id="waitingIndicator" style="padding:8px;margin-bottom:10px;background:#fff3cd;color:#856404;border-radius:6px;font-size:11px;text-align:center">Waiting for bot response...</div>
+                <button id="captureBtn" class="csp-btn" style="background:linear-gradient(135deg,#6c757d,#5a6268);color:#fff;opacity:0.6;cursor:not-allowed">Capture & Review</button>
+                <button id="skipBtn" class="csp-btn" style="display:none;background:#fd7e14;color:#fff">Skip This Response</button>
+                <button id="skipAllBtn" class="csp-btn" style="display:none;background:#dc3545;color:#fff;font-size:10px;padding:6px">Skip All Pending</button>
+                <button id="manageTestAccBtn" class="csp-btn" style="background:#17a2b8;color:#fff">Test Account Settings</button>
+                <div style="border:1px solid #dee2e6;border-radius:8px;padding:8px;margin-bottom:8px;background:#f8f9fa">
+                    <button id="downloadExcelBtn" class="csp-btn" style="background:linear-gradient(135deg,#28a745,#218838);color:#fff;margin-bottom:6px">📊 Download Excel + Open SP (0)</button>
+                    <button id="downloadPdfBtn" class="csp-btn" style="background:linear-gradient(135deg,#dc3545,#c82333);color:#fff;margin-bottom:6px">PDF (0)</button>
+                    <button id="downloadBothBtn" class="csp-btn" style="background:linear-gradient(135deg,#FF9900,#e88b00);color:#fff;font-size:10px;padding:7px;margin:0">Download Both</button>
+                </div>
+                <button id="clearBtn" class="csp-btn" style="background:#6c757d;color:#fff;margin-bottom:0">Clear All Data</button>
+                <div id="statusText" style="margin-top:10px;padding:8px;background:#f8f9fa;border-radius:6px;font-size:11px;color:#495057;text-align:center">Entries: <strong>0</strong></div>
+            </div>`;
+        document.body.appendChild(panel);
+        clearElementCache();
+        createFloatingBubble();
+        makeDraggable(panel, panel.querySelector('#panelHeader'));
+
+        getElement('minimizeBtn').onclick = (e) => { e.stopPropagation(); toggleMinimize(); };
+        getElement('changeUserBtn').onclick = async () => { localStorage.removeItem(STORAGE_KEYS.username); panel.style.display='none'; await showUsernamePrompt(); getElement('usernameDisplay').textContent=currentUsername; panel.style.display='block'; };
+        getElement('captureBtn').onclick = () => { const c=getCurrentResponse(); if(c) openReviewModal(c); else showNotification('No pending response','warning'); };
+        getElement('skipBtn').onclick = () => { if(responseQueue.length>0) skipCurrentResponse(); };
+        getElement('skipAllBtn').onclick = () => { if(responseQueue.length>1 && confirm(`Skip all ${responseQueue.length}?`)) skipAllResponses(); };
+        getElement('manageTestAccBtn').onclick = openTestAccountSettings;
+        getElement('spIndicator').onclick = openSPUrlPrompt;
+        getElement('downloadExcelBtn').onclick = downloadExcel;
+        getElement('downloadPdfBtn').onclick = downloadPDF;
+        getElement('downloadBothBtn').onclick = async () => { if(!chatData.length) return alert('No data'); await downloadExcel(); await downloadPDF(); };
+        getElement('clearBtn').onclick = clearData;
+
+        refreshPanelState(); updateStatus(); updateSharePointIndicator();
+
+        setInterval(() => {
+            const timerEl = getElement('resetTimer');
+            if (timerEl) { const n=new Date(), rt=new Date(n); rt.setHours(23,59,0,0); if(n>=rt) rt.setDate(rt.getDate()+1); const mins=Math.round((rt-n)/60000); timerEl.innerHTML=`Reset 11:59 PM (~${Math.floor(mins/60)}h ${mins%60}m)`; }
+            const memEl = getElement('memoryIndicator');
+            if (memEl) { const heapMB=performance.memory?Math.round(performance.memory.usedJSHeapSize/1048576):null; const imgCount=chatData.filter(d=>d._hasImage).length;
+                if(heapMB!==null){memEl.innerHTML=`RAM: ${heapMB}MB | ${imgCount} imgs on disk`;memEl.style.background=heapMB>500?'#fff3cd':'#d4edda';memEl.style.color=heapMB>500?'#856404':'#155724';memEl.style.borderColor=heapMB>500?'#ffc107':'#28a745';}
+                else memEl.innerHTML=`${imgCount} images on disk | 0 in RAM`;
+            }
+        }, 30000);
+    }
+
+    function openTestAccountSettings() {
+        const modal = document.createElement('div');
+        modal.innerHTML = `<div style="position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:100000;display:flex;align-items:center;justify-content:center;font-family:Arial">
+            <div style="background:#fff;width:450px;max-width:95vw;border-radius:12px;overflow:hidden">
+                <div style="background:#17a2b8;color:#fff;padding:15px 20px"><h3 style="margin:0">Test Account Settings</h3></div>
+                <div style="padding:20px">
+                    <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px;display:block;margin-bottom:4px">Email:</label><input type="email" id="sEmail" value="${savedTestAccount.email||''}" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:6px;box-sizing:border-box"/></div>
+                    <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px;display:block;margin-bottom:4px">Password:</label><input type="text" id="sPass" value="${savedTestAccount.password||''}" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:6px;box-sizing:border-box"/></div>
+                    <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px;display:block;margin-bottom:4px">Customer ID:</label><input type="text" id="sCid" value="${savedTestAccount.customerId||''}" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:6px;box-sizing:border-box"/></div>
+                    <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px;display:block;margin-bottom:4px">GCS/MCS Link:</label><input type="text" id="sGcs" value="${savedTestAccount.gcsLink||''}" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:6px;box-sizing:border-box"/></div>
+                    <div style="display:flex;gap:10px"><button id="cancelS" style="flex:1;padding:10px;background:#6c757d;color:#fff;border:none;border-radius:6px;cursor:pointer">Cancel</button><button id="saveS" style="flex:1;padding:10px;background:#28a745;color:#fff;border:none;border-radius:6px;cursor:pointer;font-weight:bold">Save</button></div>
+                </div></div></div>`;
+        document.body.appendChild(modal);
+        modal.querySelector('#cancelS').onclick = () => modal.remove();
+        modal.querySelector('#saveS').onclick = () => { saveTestAccount({ email:modal.querySelector('#sEmail').value.trim(), password:modal.querySelector('#sPass').value.trim(), customerId:modal.querySelector('#sCid').value.trim(), gcsLink:modal.querySelector('#sGcs').value.trim() }); modal.remove(); showNotification('Saved!','success'); };
+        modal.firstElementChild.onclick = (e) => { if(e.target===modal.firstElementChild) modal.remove(); };
+    }
+
+    function makeDraggable(el, handle) {
+        let p1=0,p2=0,p3=0,p4=0;
+        handle.onmousedown = (e) => { if(e.target.tagName==='BUTTON') return; e.preventDefault(); p3=e.clientX; p4=e.clientY;
+            document.onmouseup = () => { document.onmouseup=null; document.onmousemove=null; };
+            document.onmousemove = (e) => { p1=p3-e.clientX; p2=p4-e.clientY; p3=e.clientX; p4=e.clientY; el.style.top=(el.offsetTop-p2)+"px"; el.style.left=(el.offsetLeft-p1)+"px"; };
+        };
+    }
+
+    // ===== REVIEW MODAL =====
+    function openReviewModal(responseData) {
+        if (!responseData) return;
+        const sNo = chatData.length + 1;
+        const queryTimestamp = responseData.timestamp || new Date().toISOString();
+        const queryLocalTime = formatTimeOnly(queryTimestamp);
+        const spUrl = getSPFolderUrl();
+
+        const chatEntry = { sNo, queryTimestamp, queryLocalTime, testingDate:formatDate(queryTimestamp), testerLogin:currentUsername, conversationId:responseData.conversationId||'N/A', messageId:responseData.messageId||'N/A', query:responseData.userMessage||'N/A', preProdBotResponse:responseData.botMessage||'N/A', responseTime:responseData.responseTime||0, responseTimeFormatted:responseData.responseTimeFormatted||'N/A' };
+        const qc = responseQueue.length;
+
+        const modal = document.createElement('div');
+        modal.id = 'reviewModal';
+        modal.innerHTML = `
+        <div style="position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:100000;display:flex;align-items:center;justify-content:center;font-family:Arial">
+            <div style="background:#fff;width:900px;max-width:95vw;max-height:95vh;border-radius:12px;overflow:hidden;display:flex;flex-direction:column">
+                <div style="background:linear-gradient(135deg,#232F3E,#37475A);color:#fff;padding:15px 20px;border-bottom:3px solid #FF9900">
+                    <div style="display:flex;justify-content:space-between;align-items:center">
+                        <div><h3 style="margin:0;font-size:16px">Review #${sNo}</h3><p style="margin:5px 0 0;font-size:11px;opacity:0.85">${chatEntry.testerLogin} | ${chatEntry.testingDate} | ${chatEntry.responseTimeFormatted}</p></div>
+                        ${qc>1?`<div style="background:#fd7e14;padding:5px 10px;border-radius:6px;font-size:10px;font-weight:bold">${qc-1} more</div>`:''}
+                    </div>
+                </div>
+                <div style="overflow-y:auto;padding:20px;flex:1">
+                    <div style="margin-bottom:20px">
+                        <h4 style="margin:0 0 10px;border-bottom:2px solid #FF9900;padding-bottom:5px">Screenshot</h4>
+                        <div id="pasteZone" tabindex="0" style="border:3px dashed #FF9900;border-radius:12px;padding:25px;text-align:center;background:linear-gradient(135deg,#fff9f0,#fff3e0);cursor:pointer;min-height:120px;display:flex;flex-direction:column;align-items:center;justify-content:center;outline:none">
+                            <div id="pastePrompt"><h3 style="margin:0 0 6px;font-size:14px">Click here & Ctrl+V</h3><p style="margin:0;color:#666;font-size:11px">Win+Shift+S then paste</p></div>
+                            <div id="pastePreview" style="display:none;width:100%"><img id="previewImage" style="max-width:100%;max-height:250px;border-radius:8px"/><div id="imageInfo" style="margin-top:8px;font-size:10px;color:#666"></div><br/><button id="clearImage" style="padding:5px 14px;background:#dc3545;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:10px">X Clear</button></div>
+                        </div>
+                    </div>
+                    <div style="margin-bottom:20px">
+                        <h4 style="margin:0 0 10px;border-bottom:2px solid #17a2b8;padding-bottom:5px">Auto-Captured</h4>
+                        <div style="background:#f8f9fa;padding:12px;border-radius:8px;font-size:11px">
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
+                                <div><strong>Msg ID:</strong><div style="background:#fff;padding:6px;border-radius:4px;margin-top:3px;word-break:break-all;font-size:10px;border:1px solid #ddd">${chatEntry.messageId}</div></div>
+                                <div><strong>Conv ID:</strong><div style="background:#fff;padding:6px;border-radius:4px;margin-top:3px;word-break:break-all;font-size:10px;border:1px solid #ddd">${chatEntry.conversationId}</div></div>
+                            </div>
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
+                                <div><strong>Query Time:</strong><div style="background:#f8f9fa;padding:6px;border-radius:4px;margin-top:3px;font-weight:bold;font-size:10px;border:1px solid #ddd">${chatEntry.queryLocalTime}</div></div>
+                                <div><strong>Response Time:</strong><div style="background:#f8f9fa;padding:6px;border-radius:4px;margin-top:3px;font-weight:bold;font-size:10px;border:1px solid #ddd">${chatEntry.responseTimeFormatted}</div></div>
+                            </div>
+                            <div style="margin-bottom:10px"><strong>Query:</strong><div style="background:#e3f2fd;padding:8px;border-radius:4px;margin-top:3px;max-height:60px;overflow-y:auto">${chatEntry.query}</div></div>
+                            <div><strong>Bot Response:</strong><div style="background:#e8f5e9;padding:8px;border-radius:4px;margin-top:3px;max-height:80px;overflow-y:auto">${chatEntry.preProdBotResponse}</div></div>
+                        </div>
+                    </div>
+                    <div style="margin-bottom:20px">
+                        <h4 style="margin:0 0 10px;border-bottom:2px solid #28a745;padding-bottom:5px">Assessment</h4>
+                        <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px">HVA <span style="color:red">*</span></label><select id="hvaSelect" style="width:100%;padding:10px;border:2px solid #ddd;border-radius:6px;margin-top:5px">${HVA_OPTIONS.map(o=>`<option value="${o==='Select HVA...'?'':o}">${o}</option>`).join('')}</select></div>
+                        <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px">Status <span style="color:red">*</span></label>
+                            <div style="display:flex;gap:15px;margin-top:8px">
+                                <label style="display:flex;align-items:center;gap:8px;padding:12px 30px;background:#d4edda;border-radius:8px;border:2px solid #28a745;font-size:13px;font-weight:bold;color:#155724;cursor:pointer;flex:1;justify-content:center"><input type="radio" name="responseStatus" value="Correct" style="width:18px;height:18px;cursor:pointer"/> Correct</label>
+                                <label style="display:flex;align-items:center;gap:8px;padding:12px 30px;background:#f8d7da;border-radius:8px;border:2px solid #dc3545;font-size:13px;font-weight:bold;color:#721c24;cursor:pointer;flex:1;justify-content:center"><input type="radio" name="responseStatus" value="Incorrect" style="width:18px;height:18px;cursor:pointer"/> Incorrect</label>
+                            </div>
+                        </div>
+                        <div style="margin-bottom:15px"><label style="font-weight:bold;font-size:12px">Ground Truth</label><textarea id="groundTruth" placeholder="Expected response..." style="width:100%;height:80px;padding:10px;border:2px solid #ddd;border-radius:6px;margin-top:5px;box-sizing:border-box;resize:vertical"></textarea></div>
+                        <div><label style="font-weight:bold;font-size:12px">Observations</label><textarea id="observations" placeholder="Notes..." style="width:100%;height:70px;padding:10px;border:2px solid #ddd;border-radius:6px;margin-top:5px;box-sizing:border-box;resize:vertical"></textarea></div>
+                    </div>
+                    <div style="margin-bottom:10px">
+                        <h4 style="margin:0 0 10px;border-bottom:2px solid #6c757d;padding-bottom:5px">Test Account</h4>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:15px">
+                            <div><label style="font-weight:bold;font-size:11px">Email:</label><input type="email" id="testEmail" value="${savedTestAccount.email||''}" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:11px;box-sizing:border-box"/></div>
+                            <div><label style="font-weight:bold;font-size:11px">Password:</label><input type="text" id="testPassword" value="${savedTestAccount.password||''}" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:11px;box-sizing:border-box"/></div>
+                            <div><label style="font-weight:bold;font-size:11px">Customer ID:</label><input type="text" id="testCustomerId" value="${savedTestAccount.customerId||''}" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:11px;box-sizing:border-box"/></div>
+                            <div><label style="font-weight:bold;font-size:11px">GCS/MCS Link:</label><input type="text" id="gcsLink" value="${savedTestAccount.gcsLink||''}" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:11px;box-sizing:border-box"/></div>
+                        </div>
+                    </div>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 20px;background:#f8f9fa;border-top:1px solid #ddd">
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                        <span id="imageStatus" style="font-size:11px;color:#dc3545;font-weight:bold">Screenshot required</span>
+                        <label style="font-size:11px;color:#666;cursor:pointer"><input type="checkbox" id="saveTestAccCheck" checked/> Save account</label>
+                    </div>
+                    <div style="display:flex;gap:10px">
+                        <button id="skipFromModalBtn" style="padding:10px 15px;background:#fd7e14;color:#fff;border:none;border-radius:6px;cursor:pointer">Skip</button>
+                        <button id="cancelBtn" style="padding:10px 20px;background:#6c757d;color:#fff;border:none;border-radius:6px;cursor:pointer">Cancel</button>
+                        <button id="saveBtn" disabled style="padding:10px 30px;background:#28a745;color:#fff;border:none;border-radius:6px;cursor:pointer;font-weight:bold;opacity:0.5">Save</button>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+        document.body.appendChild(modal);
+
+        let pastedImageData = null, pastedImageInfo = null;
+        const pasteZone = modal.querySelector('#pasteZone');
+        const pastePrompt = modal.querySelector('#pastePrompt');
+        const pastePreview = modal.querySelector('#pastePreview');
+        const previewImage = modal.querySelector('#previewImage');
+        const imageInfo = modal.querySelector('#imageInfo');
+        const saveBtn = modal.querySelector('#saveBtn');
+        const imageStatus = modal.querySelector('#imageStatus');
+
+        setTimeout(() => pasteZone.focus(), 100);
+
+        const handlePaste = async (e) => {
+            const items = e.clipboardData?.items; if (!items) return;
+            for (const item of items) {
+                if (item.type.startsWith('image/')) {
+                    e.preventDefault();
+                    const blob = item.getAsFile();
+                    const reader = new FileReader();
+                    reader.onload = async (ev) => {
+                        pastePrompt.innerHTML = '<h3 style="margin:0">Processing...</h3>';
+                        const proc = await processImageForStorage(ev.target.result);
+                        pastedImageData = proc.dataUrl; pastedImageInfo = proc;
+                        previewImage.src = pastedImageData;
+                        pastePrompt.style.display='none'; pastePreview.style.display='block';
+                        pasteZone.style.borderStyle='solid'; pasteZone.style.borderColor='#28a745'; pasteZone.style.background='#f0fff0';
+                        imageInfo.innerHTML = `<strong>${proc.originalWidth}x${proc.originalHeight}</strong>px | ~${proc.fileSize}KB`;
+                        updateSaveBtn();
+                        imageStatus.innerHTML = `OK ${proc.originalWidth}x${proc.originalHeight}`; imageStatus.style.color='#28a745';
+                    };
+                    reader.readAsDataURL(blob);
+                    break;
+                }
+            }
+        };
+        pasteZone.addEventListener('paste', handlePaste);
+        modal.addEventListener('paste', handlePaste);
+
+        modal.querySelector('#clearImage').onclick = (e) => {
+            e.stopPropagation();
+            pastedImageData=null; pastedImageInfo=null; previewImage.src='';
+            pastePrompt.innerHTML='<h3 style="margin:0 0 6px;font-size:14px">Click here & Ctrl+V</h3><p style="margin:0;color:#666;font-size:11px">Win+Shift+S then paste</p>';
+            pastePrompt.style.display='flex'; pastePreview.style.display='none';
+            pasteZone.style.borderStyle='dashed'; pasteZone.style.borderColor='#FF9900';
+            pasteZone.style.background='linear-gradient(135deg,#fff9f0,#fff3e0)';
+            updateSaveBtn();
+            imageStatus.innerHTML='Screenshot required'; imageStatus.style.color='#dc3545';
+            pasteZone.focus();
+        };
+
+        const updateSaveBtn = () => {
+            const hva = modal.querySelector('#hvaSelect').value;
+            const st = modal.querySelector('input[name="responseStatus"]:checked');
+            const ok = pastedImageData && hva && st;
+            saveBtn.disabled=!ok; saveBtn.style.opacity=ok?'1':'0.5';
+        };
+        modal.querySelector('#hvaSelect').onchange = updateSaveBtn;
+        modal.querySelectorAll('input[name="responseStatus"]').forEach(r => { r.onchange=updateSaveBtn; });
+        modal.querySelector('#cancelBtn').onclick = () => { pastedImageData=null; modal.remove(); showNotification('Cancelled.','info'); };
+        modal.querySelector('#skipFromModalBtn').onclick = () => { pastedImageData=null; modal.remove(); skipCurrentResponse(); };
+
+        // ===== SAVE =====
+        saveBtn.onclick = async () => {
+            const hva = modal.querySelector('#hvaSelect').value;
+            const responseStatus = modal.querySelector('input[name="responseStatus"]:checked')?.value;
+            if (!pastedImageData) return showNotification('Paste a screenshot!','warning');
+            if (!hva) return showNotification('Select HVA!','warning');
+            if (!responseStatus) return showNotification('Select status!','warning');
+
+            saveBtn.disabled=true; saveBtn.textContent='Saving...';
+
+            if (modal.querySelector('#saveTestAccCheck').checked) {
+                saveTestAccount({ email:modal.querySelector('#testEmail').value.trim(), password:modal.querySelector('#testPassword').value.trim(), customerId:modal.querySelector('#testCustomerId').value.trim(), gcsLink:modal.querySelector('#gcsLink').value.trim() });
+            }
+
+            const entryId = `entry_${Date.now()}_${Math.random().toString(36).substr(2,6)}`;
+
+            let idbOk = false;
+            for (let attempt=1; attempt<=3; attempt++) {
+                try {
+                    await ImageStore.save(entryId, pastedImageData, { width:pastedImageInfo?.processedWidth||800, height:pastedImageInfo?.processedHeight||600 });
+                    const verified = await ImageStore.verify(entryId);
+                    if (verified.isImage) { idbOk=true; break; }
+                } catch(e) { console.error(`[Save] Attempt ${attempt}:`,e); }
+                if (attempt<3) await new Promise(r => setTimeout(r,500));
+            }
+
+            if (!idbOk) { saveBtn.disabled=false; saveBtn.textContent='Save'; return showNotification('Failed to save image!','error'); }
+
+            const savedTimestamp = new Date().toISOString();
+            const savedLocalTime = formatTimeOnly(savedTimestamp);
+
+            const entry = {
+                sNo:chatEntry.sNo, entryId, hva,
+                messageId:chatEntry.messageId, conversationId:chatEntry.conversationId,
+                query:chatEntry.query, preProdBotResponse:chatEntry.preProdBotResponse,
+                responseCorrectOrIncorrect:responseStatus,
+                groundTruthResponse:modal.querySelector('#groundTruth').value.trim(),
+                observations:modal.querySelector('#observations').value.trim(),
+                _hasImage:true,
+                imageWidth:pastedImageInfo?.processedWidth||800, imageHeight:pastedImageInfo?.processedHeight||600,
+                imageOriginalWidth:pastedImageInfo?.originalWidth||800, imageOriginalHeight:pastedImageInfo?.originalHeight||600,
+                imageFileSize:pastedImageInfo?.fileSize||0,
+                gcsLink:modal.querySelector('#gcsLink').value.trim(),
+                testAccountEmail:modal.querySelector('#testEmail').value.trim(),
+                testAccountPassword:modal.querySelector('#testPassword').value.trim(),
+                testAccountCustomerId:modal.querySelector('#testCustomerId').value.trim(),
+                testingDate:chatEntry.testingDate, testerLogin:chatEntry.testerLogin,
+                responseTime:chatEntry.responseTime, responseTimeFormatted:chatEntry.responseTimeFormatted,
+                queryTimestamp:chatEntry.queryTimestamp, queryLocalTime:chatEntry.queryLocalTime,
+                savedTimestamp, savedLocalTime
+            };
+
+            chatData.push(entry);
+            saveDataToStorage();
+            removeCurrentFromQueue();
+            updateStatus();
+
+            pastedImageData=null; pastedImageInfo=null; previewImage.src='';
+            modal.remove();
+            showNotification(`Entry #${entry.sNo} saved! ${responseStatus} | Disk OK (${entry.imageFileSize}KB)`, 'success');
+        };
+
+        modal.firstElementChild.onclick = (e) => { if(e.target===modal.firstElementChild) { pastedImageData=null; modal.remove(); showNotification('Cancelled.','info'); } };
+        const escKey = (e) => { if(e.key==='Escape') { pastedImageData=null; modal.remove(); document.removeEventListener('keydown',escKey); } };
+        document.addEventListener('keydown', escKey);
+    }
+
+    // ===== STATE =====
+    function updateCaptureButtonState(ready) {
+        botResponseReady = ready;
+        const btn = getElement('captureBtn'); if(!btn) return;
+        if (ready) { btn.style.background='linear-gradient(135deg,#146EB4,#0d5a9e)'; btn.style.cursor='pointer'; btn.style.opacity='1'; btn.textContent=`Capture & Review (${responseQueue.length})`; }
+        else { btn.style.background='linear-gradient(135deg,#6c757d,#5a6268)'; btn.style.cursor='not-allowed'; btn.style.opacity='0.6'; btn.textContent='Capture & Review'; }
+    }
+
+    function updateStatus() {
+        const el=getElement('statusText'), dlExcel=getElement('downloadExcelBtn'), dlPdf=getElement('downloadPdfBtn'), dlBoth=getElement('downloadBothBtn');
+        const expected = chatData.filter(d=>d._hasImage).length;
+        const spUrl = getSPFolderUrl();
+        if (el) {
+            let s = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap">`;
+            s += `<span>Entries: <strong>${chatData.length}</strong></span>`;
+            if (chatData.length>0) {
+                const stats = chatData.reduce((a,i) => { a[i.responseCorrectOrIncorrect]=(a[i.responseCorrectOrIncorrect]||0)+1; return a; },{});
+                s += `<span style="color:#155724">OK ${stats['Correct']||0}</span>`;
+                s += `<span style="color:#721c24">Fail ${stats['Incorrect']||0}</span>`;
+                if (expected>0) s += `<span style="color:#28a745">Imgs ${expected}</span>`;
+            }
+            s += `</div>`; el.innerHTML=s;
+        }
+        if (dlExcel) dlExcel.textContent = spUrl ? `📊 Download Excel + Open SP (${chatData.length})` : `📊 Download Excel (${chatData.length})`;
+        if (dlPdf) dlPdf.textContent = `PDF (${expected})`;
+        if (dlBoth) dlBoth.textContent = `Download Both (${chatData.length})`;
+        updateBubble();
+    }
+
+    function clearData() {
+        if (!chatData.length && !responseQueue.length) { showNotification('No data','warning'); return; }
+        const imgCount = chatData.filter(d=>d._hasImage).length;
+        const modal = document.createElement('div');
+        modal.innerHTML = `
+        <div style="position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:200000;display:flex;align-items:center;justify-content:center;font-family:Arial">
+            <div style="background:#fff;width:420px;max-width:95vw;border-radius:12px;overflow:hidden">
+                <div style="background:linear-gradient(135deg,#dc3545,#c82333);color:#fff;padding:20px;text-align:center">
+                    <h3 style="margin:0">Clear All Data?</h3><p style="margin:8px 0 0;opacity:0.9;font-size:12px">Cannot be undone</p>
+                </div>
+                <div style="padding:20px">
+                    <div style="background:#f8f9fa;border-radius:8px;padding:15px;margin-bottom:15px">
+                        <div style="display:flex;justify-content:space-between;margin-bottom:8px"><span>Entries</span><strong>${chatData.length}</strong></div>
+                        <div style="display:flex;justify-content:space-between;margin-bottom:8px"><span>Pending</span><strong style="color:#fd7e14">${responseQueue.length}</strong></div>
+                        <div style="display:flex;justify-content:space-between"><span>Images</span><strong style="color:#dc3545">${imgCount}</strong></div>
+                    </div>
+                    <label style="display:flex;align-items:center;gap:10px;padding:10px;border:2px solid #dee2e6;border-radius:8px;cursor:pointer;margin-bottom:15px">
+                        <input type="checkbox" id="confirmDeleteCheck" style="width:18px;height:18px;accent-color:#dc3545"/>
+                        <span style="font-size:12px">I understand — delete all <strong>${chatData.length} entries</strong></span>
+                    </label>
+                    <div style="display:flex;gap:10px">
+                        <button id="cancelClearBtn" style="flex:1;padding:12px;background:#6c757d;color:#fff;border:none;border-radius:8px;cursor:pointer;font-weight:bold">Cancel</button>
+                        <button id="confirmClearBtn" disabled style="flex:1;padding:12px;background:#dc3545;color:#fff;border:none;border-radius:8px;cursor:pointer;font-weight:bold;opacity:0.4">Delete</button>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+        document.body.appendChild(modal);
+        const chk=modal.querySelector('#confirmDeleteCheck'), btn=modal.querySelector('#confirmClearBtn');
+        chk.onchange = () => { btn.disabled=!chk.checked; btn.style.opacity=chk.checked?'1':'0.4'; };
+        modal.querySelector('#cancelClearBtn').onclick = () => modal.remove();
+        btn.onclick = () => { if(!chk.checked) return; const d=chatData.length; chatData=[]; responseQueue=[]; saveDataToStorage(); saveQueueToStorage(); ImageStore.clear().catch(()=>{}); updateStatus(); refreshPanelState(); modal.remove(); showNotification(`Deleted ${d} entries, ${imgCount} images`,'info'); };
+        modal.firstElementChild.onclick = (e) => { if(e.target===modal.firstElementChild) modal.remove(); };
+        const escH = (e) => { if(e.key==='Escape') { modal.remove(); document.removeEventListener('keydown',escH); } };
+        document.addEventListener('keydown', escH);
+    }
+
+    // ===== NOTIFICATION =====
+    function showNotification(message, type='info') {
+        const colors = { success:'#28a745', error:'#dc3545', info:'#17a2b8', warning:'#ffc107' };
+        const n = document.createElement('div');
+        n.style.cssText = `position:fixed;bottom:20px;right:20px;padding:12px 20px;border-radius:8px;color:${type==='warning'?'#212529':'#fff'};font-family:Arial;font-size:13px;z-index:200000;background:${colors[type]};box-shadow:0 4px 15px rgba(0,0,0,0.3);transform:translateX(100%);transition:transform 0.25s;max-width:400px`;
+        n.textContent = message;
+        document.body.appendChild(n);
+        requestAnimationFrame(() => n.style.transform='translateX(0)');
+        setTimeout(() => { n.style.transform='translateX(100%)'; setTimeout(() => n.remove(), 250); }, 4000);
+    }
+
+    // ===== NETWORK INTERCEPTION =====
+    const onBotResponse = debounce((data) => {
+        if (!isValidMessage(data.userMessage) || !isValidMessage(data.botMessage)) return;
+        addToQueue(data);
+        showNotification(`Bot response! (${data.responseTimeFormatted}) | Queue: ${responseQueue.length}`, 'success');
+    }, 150);
+
+    const origXHROpen = XMLHttpRequest.prototype.open;
+    const origXHRSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url, ...rest) { this._url=url; return origXHROpen.apply(this,[method,url,...rest]); };
+    XMLHttpRequest.prototype.send = function(body) {
+        if (this._url?.includes('chat')) {
+            try { const req=JSON.parse(body); pendingRequest = { conversationId:req.conversationId||req.conversation_id||'N/A', userMessage:req.message||req.userMessage||req.query||'N/A', timestamp:new Date().toISOString(), requestStartTime:performance.now() }; } catch{}
+            this.addEventListener('load', function() {
+                if (this.status>=200 && this.status<300 && pendingRequest) {
+                    try { const t=performance.now(), rt=t-pendingRequest.requestStartTime; const res=JSON.parse(this.responseText);
+                        onBotResponse({ ...pendingRequest, messageId:res.messageId||res.message_id||'N/A', botMessage:res.response||res.message||res.botMessage||res.botResponse||'N/A', responseTime:rt, responseTimeFormatted:formatResponseTime(rt) });
+                        pendingRequest=null;
+                    } catch{}
+                }
+            });
+        }
+        return origXHRSend.apply(this, arguments);
+    };
+
+    const origFetch = window.fetch;
+    window.fetch = function(...args) {
+        const url = args[0];
+        if (typeof url==='string' && url.includes('chat')) {
+            const opts=args[1]||{}, startTime=performance.now();
+            try { const req=JSON.parse(opts.body); pendingRequest = { conversationId:req.conversationId||req.conversation_id||'N/A', userMessage:req.message||req.userMessage||req.query||'N/A', timestamp:new Date().toISOString(), requestStartTime:startTime }; } catch{}
+            return origFetch.apply(this, args).then(response => {
+                const endTime=performance.now();
+                response.clone().json().then(res => {
+                    if (pendingRequest) { const rt=endTime-pendingRequest.requestStartTime;
+                        onBotResponse({ ...pendingRequest, messageId:res.messageId||res.message_id||'N/A', botMessage:res.response||res.message||res.botMessage||res.botResponse||'N/A', responseTime:rt, responseTimeFormatted:formatResponseTime(rt) });
+                        pendingRequest=null;
+                    }
+                }).catch(()=>{});
+                return response;
+            });
+        }
+        return origFetch.apply(this, args);
+    };
+
+    // ============================================================
+    //  EXCEL DOWNLOAD + AUTO-OPEN SP FOLDER
+    // ============================================================
+    async function downloadExcel() {
+        if (!chatData.length) return alert('No data');
+
+        const loader = document.createElement('div');
+        loader.innerHTML = `<div style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#232F3E;color:#fff;padding:30px 50px;border-radius:12px;z-index:150000;font-family:Arial;border:2px solid #28a745;text-align:center;min-width:300px">
+            <div style="font-size:16px;font-weight:bold">Generating Excel...</div>
+            <div id="excelProgress" style="margin-top:10px;font-size:11px;color:#28a745">Preparing...</div>
+            <div style="margin-top:12px;background:#37475A;border-radius:10px;overflow:hidden;height:8px"><div id="excelProgressBar" style="width:0%;height:100%;background:#28a745;transition:width 0.3s;border-radius:10px"></div></div>
+        </div>`;
+        document.body.appendChild(loader);
+        const barEl=loader.querySelector('#excelProgressBar'), progEl=loader.querySelector('#excelProgress');
+        const setP = (p,t) => { if(barEl) barEl.style.width=p+'%'; if(progEl) progEl.textContent=t; };
+
+        try {
+            setP(10, 'Generating...');
+            const buffer = await generateExcelBuffer(chatData);
+
+            setP(80, 'Writing file...');
+            const blob = new Blob([buffer], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+            const sizeMB = (blob.size/1048576).toFixed(2);
+
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `Pre-Prod_Results.xlsx`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+            // Auto-open SharePoint folder
+            const spUrl = getSPFolderUrl();
+            if (spUrl) {
+                setTimeout(() => { window.open(spUrl, '_blank'); }, 800);
+            }
+
+            setP(100, 'Done!');
+            setTimeout(() => {
+                loader.remove();
+                const spMsg = spUrl ? ' | SP folder opened — drag file there!' : '';
+                showNotification(`Excel: ${chatData.length} entries (${sizeMB}MB)${spMsg}`, 'success');
+            }, 600);
+
+        } catch(error) {
+            console.error('[Excel]', error);
+            loader.remove();
+            showNotification(`Excel failed: ${error.message}`, 'error');
+        }
+    }
+
+    // ============================================================
+    //  PDF DOWNLOAD
+    // ============================================================
+async function downloadPDF() {
+    if (!chatData.length) return alert('No data');
+
+    const entriesWithImages = chatData.filter(d => d._hasImage && d.entryId);
+    if (entriesWithImages.length === 0) return alert('No images to export');
+
+    let preVerifyOk = 0, preVerifyMissing = 0;
+    for (const item of entriesWithImages) {
+        if (await ImageStore.has(item.entryId)) preVerifyOk++;
+        else preVerifyMissing++;
+    }
+
+    if (preVerifyOk === 0) {
+        return alert(`All ${entriesWithImages.length} images are missing from disk!\n\nImages may have been cleared. You need to recapture them.`);
+    }
+
+    const totalImages = preVerifyOk;
+    const totalBatches = Math.ceil(entriesWithImages.length / CONFIG.PDF_BATCH_SIZE);
+
+    if (preVerifyMissing > 0) {
+        if (!confirm(`${preVerifyMissing} of ${entriesWithImages.length} images missing from disk.\n${preVerifyOk} images available.\n\nContinue with available images?`)) return;
+    } else if (totalImages > CONFIG.MEMORY_WARN_THRESHOLD) {
+        if (!confirm(`${totalImages} images | ${totalBatches} PDF file(s)\nHIGH quality 1920px JPEG 92%\n\nMay take a few minutes. Continue?`)) return;
+    }
+
+    const loader = document.createElement('div');
+    loader.innerHTML = `
+        <div style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#232F3E;color:#fff;padding:30px 50px;border-radius:12px;z-index:150000;font-family:Arial;font-size:14px;box-shadow:0 10px 40px rgba(0,0,0,0.4);border:2px solid #dc3545;text-align:center;min-width:380px">
+            <div style="font-size:16px;font-weight:bold">Generating PDF</div>
+            <div style="margin-top:6px;font-size:11px;color:#aaa">${totalImages} images | ${totalBatches} file(s) | 1920px HIGH</div>
+            <div id="pdfProgress" style="margin-top:10px;font-size:12px;color:#dc3545">Preparing...</div>
+            <div style="margin-top:12px;background:#37475A;border-radius:10px;overflow:hidden;height:10px">
+                <div id="pdfProgressBar" style="width:0%;height:100%;background:linear-gradient(90deg,#dc3545,#ff6b6b);transition:width 0.3s;border-radius:10px"></div>
+            </div>
+            <div id="pdfDetail" style="margin-top:8px;font-size:10px;color:#aaa"></div>
+            <div id="pdfMemory" style="margin-top:4px;font-size:9px;color:#666"></div>
+        </div>`;
+    document.body.appendChild(loader);
+
+    const progressEl = loader.querySelector('#pdfProgress');
+    const barEl = loader.querySelector('#pdfProgressBar');
+    const detailEl = loader.querySelector('#pdfDetail');
+    const memEl = loader.querySelector('#pdfMemory');
+    const setProgress = (pct, text, detail) => {
+        if (barEl) barEl.style.width = `${Math.min(pct, 100)}%`;
+        if (progressEl) progressEl.textContent = text;
+        if (detailEl) detailEl.textContent = detail || '';
+        if (memEl && performance.memory) {
+            memEl.textContent = `RAM: ${Math.round(performance.memory.usedJSHeapSize / 1048576)}MB`;
+        }
+    };
+
+    try {
+        const dateStr = new Date().toISOString().slice(0, 10);
+        let globalPageIndex = 0, totalCompressedKB = 0, successCount = 0, failCount = 0;
+
+        const correct = chatData.filter(d => d.responseCorrectOrIncorrect === 'Correct').length;
+        const incorrect = chatData.filter(d => d.responseCorrectOrIncorrect === 'Incorrect').length;
+        const accuracy = chatData.length > 0 ? ((correct / chatData.length) * 100).toFixed(1) : '0.0';
+
+        for (let batchNum = 0; batchNum < totalBatches; batchNum++) {
+            const batchStart = batchNum * CONFIG.PDF_BATCH_SIZE;
+            const batchEnd = Math.min(batchStart + CONFIG.PDF_BATCH_SIZE, entriesWithImages.length);
+            const batchEntries = entriesWithImages.slice(batchStart, batchEnd);
+            const batchLabel = totalBatches > 1 ? ` (Part ${batchNum + 1}/${totalBatches})` : '';
+
+            setProgress(Math.round((batchNum / totalBatches) * 100), `Building PDF${batchLabel}...`, '');
+
+            const { jsPDF } = window.jspdf;
+            const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+            const pageW = pdf.internal.pageSize.getWidth();
+            const pageH = pdf.internal.pageSize.getHeight();
+            const margin = 10, usableW = pageW - margin * 2;
+
+            // ==================== COVER PAGE ====================
+            pdf.setFillColor(35, 47, 62);
+            pdf.rect(0, 0, pageW, pageH, 'F');
+            pdf.setFillColor(255, 153, 0);
+            pdf.rect(0, 55, pageW, 4, 'F');
+            pdf.setTextColor(255, 255, 255);
+            pdf.setFontSize(26);
+            pdf.setFont('helvetica', 'bold');
+            pdf.text(`Pre-Prod Screenshots${batchLabel}`, pageW / 2, 40, { align: 'center' });
+            pdf.setFontSize(13);
+            pdf.setFont('helvetica', 'normal');
+            pdf.setTextColor(255, 153, 0);
+            pdf.text(`Tester: ${currentUsername}`, pageW / 2, 72, { align: 'center' });
+            pdf.setTextColor(200, 200, 200);
+            pdf.setFontSize(11);
+            pdf.text(`${formatLocalTime(new Date().toISOString())}`, pageW / 2, 82, { align: 'center' });
+            pdf.text(`Entries ${batchStart + 1}-${batchEnd} of ${entriesWithImages.length}`, pageW / 2, 90, { align: 'center' });
+            pdf.setFontSize(12);
+            pdf.setTextColor(40, 167, 69);
+            pdf.text(`Correct: ${correct}`, pageW / 2 - 40, 105, { align: 'center' });
+            pdf.setTextColor(220, 53, 69);
+            pdf.text(`Incorrect: ${incorrect}`, pageW / 2 + 40, 105, { align: 'center' });
+            pdf.setTextColor(255, 255, 255);
+            pdf.setFontSize(16);
+            pdf.text(`Accuracy: ${accuracy}%`, pageW / 2, 120, { align: 'center' });
+            pdf.setTextColor(100, 100, 100);
+            pdf.setFontSize(9);
+            pdf.text('Pre-Prod v6.1.0', pageW / 2, pageH - 15, { align: 'center' });
+
+            // ==================== IMAGE PAGES ====================
+            for (let i = 0; i < batchEntries.length; i++) {
+                const item = batchEntries[i];
+                globalPageIndex++;
+                const overallPct = Math.round(((batchNum * CONFIG.PDF_BATCH_SIZE + i + 1) / entriesWithImages.length) * 95);
+                setProgress(overallPct, `Image ${globalPageIndex}/${entriesWithImages.length}${batchLabel}`, `Entry #${item.sNo}`);
+
+                pdf.addPage('a4', 'landscape');
+                let imgData = await ImageStore.getImageData(item.entryId);
+
+                // ========== HEADER — 2 rows ==========
+                // Row 1: Entry#, Status badge, HVA, Response time
+                pdf.setFillColor(35, 47, 62);
+                pdf.rect(0, 0, pageW, 10, 'F');
+
+                pdf.setTextColor(255, 255, 255);
+                pdf.setFontSize(11);
+                pdf.setFont('helvetica', 'bold');
+                pdf.text(`Entry #${item.sNo}`, margin, 7);
+
+                // Status badge
+                const isC = item.responseCorrectOrIncorrect === 'Correct';
+                const stxt = item.responseCorrectOrIncorrect || 'N/A';
+                if (isC) pdf.setFillColor(40, 167, 69); else pdf.setFillColor(220, 53, 69);
+                const badgeW = pdf.getTextWidth(stxt) + 8;
+                pdf.roundedRect(margin + 42, 2, badgeW, 7, 1.5, 1.5, 'F');
+                pdf.setTextColor(255, 255, 255);
+                pdf.setFontSize(7);
+                pdf.text(stxt, margin + 46, 7);
+
+                // HVA + Response time on right
+                pdf.setTextColor(255, 200, 100);
+                pdf.setFontSize(8);
+                pdf.setFont('helvetica', 'normal');
+                pdf.text(`${item.hva || 'N/A'}  |  ${item.responseTimeFormatted || 'N/A'}`, pageW - margin, 7, { align: 'right' });
+
+                // Row 2: Message ID + Conversation ID on SAME LINE
+                pdf.setFillColor(44, 62, 80);
+                pdf.rect(0, 10, pageW, 7, 'F');
+
+                const halfW = pageW / 2;
+                pdf.setFontSize(6.5);
+                // Message ID — left half
+                pdf.setFont('helvetica', 'bold');
+                pdf.setTextColor(100, 180, 255);
+                pdf.text('Message ID:', margin, 14.5);          // Changed from 'MSG:'
+                pdf.setFont('helvetica', 'normal');
+                pdf.setTextColor(220, 230, 240);
+                const msgId = item.messageId || 'N/A';
+                const maxMsgW = halfW - margin - 30;            // Adjusted for longer label
+                let msgDisplay = msgId;
+                if (pdf.getTextWidth(msgId) > maxMsgW) {
+                    while (pdf.getTextWidth(msgDisplay + '...') > maxMsgW && msgDisplay.length > 10) {
+                        msgDisplay = msgDisplay.substring(0, msgDisplay.length - 1);
+                    }
+                    msgDisplay += '...';
+                }
+                pdf.text(msgDisplay, margin + 24, 14.5);
+                // Separator dot
+                pdf.setTextColor(100, 120, 140);
+                pdf.text('|', halfW - 2, 14.5);
+
+                // Conversation ID — right half
+                pdf.setFont('helvetica', 'bold');
+                pdf.setTextColor(100, 180, 255);
+                pdf.text('Conversation ID:', halfW + 2, 14.5);
+                pdf.setFont('helvetica', 'normal');
+                pdf.setTextColor(220, 230, 240);
+                const convId = item.conversationId || 'N/A';
+                const maxConvW = halfW - margin - 38;
+                let convDisplay = convId;
+                if (pdf.getTextWidth(convId) > maxConvW) {
+                    while (pdf.getTextWidth(convDisplay + '...') > maxConvW && convDisplay.length > 10) {
+                        convDisplay = convDisplay.substring(0, convDisplay.length - 1);
+                    }
+                    convDisplay += '...';
+                }
+                pdf.text(convDisplay, halfW + 34, 14.5);
+                // Orange accent line
+                pdf.setFillColor(255, 153, 0);
+                pdf.rect(0, 17, pageW, 1.5, 'F');
+
+                // ========== QUERY & BOT RESPONSE ==========
+                const metaY = 20;
+                const metaH = 26;
+                pdf.setFillColor(248, 249, 250);
+                pdf.rect(margin, metaY, usableW, metaH, 'F');
+                pdf.setDrawColor(222, 226, 230);
+                pdf.rect(margin, metaY, usableW, metaH, 'S');
+
+                // Query
+                pdf.setFontSize(7);
+                pdf.setFont('helvetica', 'bold');
+                pdf.setTextColor(21, 101, 192);
+                pdf.text('Query:', margin + 3, metaY + 5);
+                pdf.setFont('helvetica', 'normal');
+                pdf.setTextColor(33, 37, 41);
+                const queryLines = pdf.splitTextToSize((item.query || '').substring(0, 300), usableW - 22);
+                pdf.text(queryLines.slice(0, 2), margin + 18, metaY + 5);
+
+                // Separator
+                const sepY = metaY + 12;
+                pdf.setDrawColor(230, 230, 230);
+                pdf.setLineWidth(0.15);
+                pdf.line(margin + 3, sepY, margin + usableW - 3, sepY);
+
+                // Bot Response
+                pdf.setFont('helvetica', 'bold');
+                pdf.setTextColor(21, 128, 61);
+                pdf.text('Bot:', margin + 3, sepY + 4);
+                pdf.setFont('helvetica', 'normal');
+                pdf.setTextColor(33, 37, 41);
+                const botLines = pdf.splitTextToSize((item.preProdBotResponse || '').substring(0, 350), usableW - 18);
+                pdf.text(botLines.slice(0, 3), margin + 14, sepY + 4);
+
+                // ========== IMAGE ==========
+                const imgY = metaY + metaH + 2;
+                const imgAreaH = pageH - imgY - 10;
+
+                if (imgData) {
+                    try {
+                        const compressed = await compressImageForPDF(imgData);
+                        imgData = null;
+
+                        const ar = compressed.width / compressed.height;
+                        let iw = usableW, ih = iw / ar;
+                        if (ih > imgAreaH) { ih = imgAreaH; iw = ih * ar; }
+                        const ix = margin + (usableW - iw) / 2;
+
+                        pdf.setDrawColor(200, 200, 200);
+                        pdf.setLineWidth(0.3);
+                        pdf.rect(ix - 0.5, imgY - 0.5, iw + 1, ih + 1, 'S');
+                        pdf.addImage(compressed.dataUrl, 'JPEG', ix, imgY, iw, ih);
+
+                        pdf.setTextColor(150, 150, 150);
+                        pdf.setFontSize(6);
+                        pdf.text(`${compressed.width}x${compressed.height} | JPEG 92% | ${compressed.compressedKB}KB`, pageW / 2, imgY + ih + 4, { align: 'center' });
+
+                        totalCompressedKB += compressed.compressedKB;
+                        successCount++;
+                        compressed.dataUrl = null;
+                    } catch (err) {
+                        imgData = null;
+                        pdf.setFillColor(255, 243, 205);
+                        pdf.rect(margin, imgY, usableW, 30, 'F');
+                        pdf.setTextColor(133, 100, 4);
+                        pdf.setFontSize(10);
+                        pdf.text('Image failed: ' + err.message.substring(0, 50), pageW / 2, imgY + 15, { align: 'center' });
+                        failCount++;
+                    }
+                } else {
+                    pdf.setFillColor(248, 215, 218);
+                    pdf.rect(margin, imgY, usableW, 30, 'F');
+                    pdf.setTextColor(114, 28, 36);
+                    pdf.setFontSize(10);
+                    pdf.text('Image missing from disk', pageW / 2, imgY + 15, { align: 'center' });
+                    failCount++;
+                }
+
+                // ========== FOOTER ==========
+                pdf.setTextColor(150, 150, 150);
+                pdf.setFontSize(7);
+                pdf.text(`${currentUsername} | ${item.testingDate} | Pg ${i + 2}/${batchEntries.length + 1} | #${item.sNo}`, pageW / 2, pageH - 5, { align: 'center' });
+
+                await new Promise(r => setTimeout(r, CONFIG.IMAGE_PROCESS_DELAY));
+            }
+
+            const suffix = totalBatches > 1 ? `_Part${batchNum + 1}of${totalBatches}` : '';
+            pdf.save(`Pre-Prod_Images_${currentUsername}_${dateStr}${suffix}.pdf`);
+
+            if (batchNum < totalBatches - 1) {
+                setProgress(Math.round(((batchNum + 1) / totalBatches) * 97), `Saved${batchLabel}! Next...`, 'Freeing memory...');
+                await new Promise(r => setTimeout(r, 2000));
+            }
+        }
+
+        setProgress(100, 'Done!', '');
+        setTimeout(() => {
+            loader.remove();
+            let msg = `${successCount} images in ${totalBatches} PDF(s) (~${(totalCompressedKB / 1024).toFixed(1)}MB)`;
+            if (failCount > 0) msg += ` | ${failCount} missing`;
+            showNotification(msg, failCount > 0 ? 'warning' : 'success');
+        }, 800);
+
+    } catch (error) {
+        console.error('[PDF]', error);
+        loader.remove();
+        showNotification(`PDF failed: ${error.message}`, 'error');
+    }
+}
+    // ===== INIT =====
+    window.addEventListener('load', async () => {
+        try { await ImageStore.init(); const c=await ImageStore.count(); console.log(`[Init] IndexedDB ready, ${c} images`); }
+        catch(e) { console.error('[Init] IndexedDB failed:',e); alert('Warning: Image storage failed.\n'+e.message); }
+
+        try { const m=await ImageStore.migrateFromOld(); if(m>0) console.log(`[Init] Migrated ${m} images`); } catch{}
+
+        loadSavedTestAccount(); loadQueueFromStorage(); loadDataFromStorage();
+        checkDailyReset(); scheduleDailyReset();
+        await showUsernamePrompt();
+        createControlPanel();
+
+        const dataCount=chatData.length, queueCount=responseQueue.length, withImages=chatData.filter(d=>d._hasImage).length;
+        const spUrl = getSPFolderUrl();
+
+        console.log(`[Init] v6.3.0 — ${currentUsername} — ${dataCount} entries, ${queueCount} queued, ${withImages} images, SP: ${spUrl?'SET':'not set'}`);
+
+        if (withImages>0) {
+            const memEl=getElement('memoryIndicator');
+            try {
+                const stats=await ImageStore.getStats();
+                const entryIds=chatData.filter(d=>d._hasImage&&d.entryId).map(d=>d.entryId);
+                let found=0, missing=0;
+                for (const id of entryIds) { if(stats.ids.includes(id)) found++; else missing++; }
+                if (memEl) {
+                    if(missing>0){memEl.innerHTML=`${found}/${withImages} on disk | ${missing} missing`;memEl.style.background='#fff3cd';memEl.style.color='#856404';memEl.style.borderColor='#ffc107';}
+                    else{memEl.innerHTML=`${found} images on disk (${stats.totalMB}MB) | 0 in RAM`;memEl.style.background='#d4edda';memEl.style.color='#155724';memEl.style.borderColor='#28a745';}
+                }
+                if(missing>0) showNotification(`${missing} of ${withImages} images missing`,'warning');
+            } catch(e) { if(memEl) { memEl.innerHTML='Could not verify images'; memEl.style.background='#fff3cd'; memEl.style.color='#856404'; } }
+            updateStatus();
+        }
+
+        const spLabel = spUrl ? ' | SP folder set' : '';
+        if (queueCount>0) showNotification(`Welcome ${currentUsername}! ${queueCount} pending.${spLabel}`,'success');
+        else if (dataCount>0) showNotification(`Welcome ${currentUsername}! ${dataCount} entries.${spLabel}`,'success');
+        else showNotification(`Welcome ${currentUsername}! v6.3.0 ready.${spLabel}`,'success');
+    });
+
+    window.addEventListener('beforeunload', () => { saveQueueToStorage(); saveDataToStorage(); });
+    setInterval(() => { if(chatData.length>0||responseQueue.length>0) { saveQueueToStorage(); saveDataToStorage(); } }, 30000);
+
+})();
